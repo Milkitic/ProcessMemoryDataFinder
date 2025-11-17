@@ -6,6 +6,7 @@ using ProcessMemoryDataFinder.Misc;
 
 namespace ProcessMemoryDataFinder.API
 {
+#if !NET8_0_OR_GREATER
     //Slightly modified (by Milkitic) signature scanner (reduce GC)
     //Slightly modified (by Piotrekol) signature scanner (added ability of scanning memory without need of mask usage)
     //
@@ -387,6 +388,475 @@ namespace ProcessMemoryDataFinder.API
             return -1;
         }
     }
+#else
+    using System.Buffers;
+    using System.Runtime.CompilerServices;
+    using System.Runtime.Intrinsics;
+    using System.Runtime.Intrinsics.X86;
 
+    internal partial class SigScan : IDisposable
+    {
+        [LibraryImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static partial bool ReadProcessMemory(
+            IntPtr hProcess,
+            IntPtr lpBaseAddress,
+            [Out] byte[] lpBuffer,
+            int dwSize,
+            out int lpNumberOfBytesRead
+        );
 
+        private byte[] m_vDumpedRegion;
+        private bool m_vDumpedRegionInitialized = false;
+        private Process m_vProcess;
+        private IntPtr m_vAddress;
+        private int m_vSize;
+        private List<Sig> m_SigQueue;
+        private readonly object m_lockObject = new object();
+        private bool m_disposed = false;
+        private bool m_useArrayPool = false;
+
+        // 分块扫描配置
+        private const int CHUNK_SIZE = 4 * 1024 * 1024; // 4MB chunks
+        private const int LOH_THRESHOLD = 85000;
+
+        #region "构造函数"
+
+        public SigScan()
+        {
+            m_vProcess = null;
+            m_vAddress = IntPtr.Zero;
+            m_vSize = 0;
+            m_vDumpedRegion = null;
+            m_SigQueue = new List<Sig>();
+        }
+
+        public SigScan(Process proc, IntPtr addr, int size, bool useArrayPool = false)
+        {
+            m_vProcess = proc;
+            m_vAddress = addr;
+            m_vSize = size;
+            m_SigQueue = new List<Sig>();
+            m_useArrayPool = useArrayPool && size >= LOH_THRESHOLD;
+        }
+
+        #endregion
+
+        #region "内存管理"
+
+        private bool DumpMemory()
+        {
+            lock (m_lockObject)
+            {
+                try
+                {
+                    if (m_vProcess == null || m_vProcess.SafeHasExited())
+                        return false;
+                    if (m_vAddress == IntPtr.Zero || m_vSize == 0)
+                        return false;
+
+                    CreateRegionBuffer();
+
+                    bool bReturn = ReadProcessMemory(
+                        m_vProcess.Handle, m_vAddress, m_vDumpedRegion, m_vSize, out int nBytesRead
+                    );
+
+                    if (!bReturn || nBytesRead != m_vSize)
+                        return false;
+
+                    m_vDumpedRegionInitialized = true;
+                    return true;
+                }
+                catch
+                {
+                    return false;
+                }
+            }
+        }
+
+        private void CreateRegionBuffer()
+        {
+            if (m_vDumpedRegion != null && m_vDumpedRegion.Length >= m_vSize)
+                return;
+
+            // 清理旧缓冲区
+            if (m_vDumpedRegion != null && m_useArrayPool)
+            {
+                ArrayPool<byte>.Shared.Return(m_vDumpedRegion);
+            }
+
+            // 分配新缓冲区
+            if (m_useArrayPool)
+            {
+                m_vDumpedRegion = ArrayPool<byte>.Shared.Rent(m_vSize);
+            }
+            else
+            {
+                m_vDumpedRegion = new byte[m_vSize];
+            }
+        }
+
+        #endregion
+
+        #region "Unsafe 核心优化 - 移除边界检查"
+
+        /// <summary>
+        /// 使用 unsafe 指针的高性能 MaskCheck
+        /// 避免数组边界检查和字符串索引开销
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private unsafe bool MaskCheckUnsafe(int offset, byte[] pattern, byte[] mask)
+        {
+            int patternLength = pattern.Length;
+
+            if (offset + patternLength > m_vSize)
+                return false;
+
+            fixed (byte* pDumped = &m_vDumpedRegion[offset])
+            fixed (byte* pPattern = pattern)
+            fixed (byte* pMask = mask)
+            {
+                for (int i = 0; i < patternLength; i++)
+                {
+                    // 0 = 通配符, 1 = 必须匹配
+                    if (pMask[i] != 0 && pDumped[i] != pPattern[i])
+                        return false;
+                }
+            }
+
+            return true;
+        }
+
+        /// <summary>
+        /// 预处理 mask 字符串为 byte[]，避免运行时字符串操作
+        /// '?' -> 0, 'x' -> 1
+        /// </summary>
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static byte[] PreprocessMask(string strMask)
+        {
+            byte[] mask = new byte[strMask.Length];
+            for (int i = 0; i < strMask.Length; i++)
+            {
+                mask[i] = (byte)(strMask[i] == '?' ? 0 : 1);
+            }
+
+            return mask;
+        }
+
+        #endregion
+
+        #region "SIMD 加速搜索 (AVX2/SSE4)"
+
+        /// <summary>
+        /// 使用 SIMD 加速的模式搜索 (适用于无通配符或少量通配符的场景)
+        /// </summary>
+        private unsafe IntPtr FindPatternSIMD(byte[] pattern, byte[] mask, int offset)
+        {
+            if (!m_vDumpedRegionInitialized && !DumpMemory())
+                return IntPtr.Zero;
+
+            int scanLength = m_vSize - pattern.Length;
+            if (scanLength <= 0)
+                return IntPtr.Zero;
+
+            // 查找第一个非通配符字节作为锚点
+            int anchorIndex = -1;
+
+            // 优化锚点选择：避免 0x00/0xFF
+            for (int i = 0; i < mask.Length; i++)
+            {
+                if (mask[i] != 0 && pattern[i] != 0x00 && pattern[i] != 0xFF)
+                {
+                    anchorIndex = i;
+                    break;
+                }
+            }
+
+            // 如果没找到好锚点，退化回第一个有效字节
+            for (int i = 0; i < mask.Length; i++)
+            {
+                if (mask[i] != 0)
+                {
+                    anchorIndex = i;
+                    break;
+                }
+            }
+
+            if (anchorIndex == -1)
+                return IntPtr.Zero; // 全是通配符
+
+            byte anchorByte = pattern[anchorIndex];
+
+            fixed (byte* pData = m_vDumpedRegion)
+            {
+                byte* pEnd = pData + scanLength;
+                byte* pCurrent = pData;
+
+                // 使用 SIMD 快速定位锚点字节
+                if (Avx2.IsSupported)
+                {
+                    Vector256<byte> vAnchor = Vector256.Create(anchorByte);
+
+                    while (pCurrent + 32 <= pEnd)
+                    {
+                        Vector256<byte> vData = Avx2.LoadVector256(pCurrent + anchorIndex);
+                        Vector256<byte> vCmp = Avx2.CompareEqual(vData, vAnchor);
+                        int matchMask = Avx2.MoveMask(vCmp);
+
+                        if (matchMask != 0)
+                        {
+                            // 找到潜在匹配，逐个验证
+                            for (int i = 0; i < 32; i++)
+                            {
+                                if ((matchMask & (1 << i)) != 0)
+                                {
+                                    int pos = (int)(pCurrent - pData) + i;
+                                    if (MaskCheckUnsafe(pos, pattern, mask))
+                                    {
+                                        return m_vAddress + (pos + offset);
+                                    }
+                                }
+                            }
+                        }
+
+                        pCurrent += 32;
+                    }
+                }
+                else if (Sse2.IsSupported)
+                {
+                    Vector128<byte> vAnchor = Vector128.Create(anchorByte);
+
+                    while (pCurrent + 16 <= pEnd)
+                    {
+                        Vector128<byte> vData = Sse2.LoadVector128(pCurrent + anchorIndex);
+                        Vector128<byte> vCmp = Sse2.CompareEqual(vData, vAnchor);
+                        int matchMask = Sse2.MoveMask(vCmp);
+
+                        if (matchMask != 0)
+                        {
+                            for (int i = 0; i < 16; i++)
+                            {
+                                if ((matchMask & (1 << i)) != 0)
+                                {
+                                    int pos = (int)(pCurrent - pData) + i;
+                                    if (MaskCheckUnsafe(pos, pattern, mask))
+                                    {
+                                        return m_vAddress + (pos + offset);
+                                    }
+                                }
+                            }
+                        }
+
+                        pCurrent += 16;
+                    }
+                }
+
+                // 处理剩余字节 (标量扫描)
+                while (pCurrent <= pEnd)
+                {
+                    int pos = (int)(pCurrent - pData);
+                    if (pCurrent[anchorIndex] == anchorByte && MaskCheckUnsafe(pos, pattern, mask))
+                    {
+                        return m_vAddress + (pos + offset);
+                    }
+
+                    pCurrent++;
+                }
+            }
+
+            return IntPtr.Zero;
+        }
+
+        #endregion
+
+        #region "优化的 Boyer-Moore-Horspool (无通配符)"
+
+        [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+        private unsafe int BoyerMooreHorspoolUnsafe(byte[] pattern)
+        {
+            if (pattern == null || pattern.Length == 0 || pattern.Length > m_vSize)
+                return -1;
+
+            int patternLen = pattern.Length;
+            int* badCharTable = stackalloc int[256];
+
+            // 初始化坏字符表
+            for (int i = 0; i < 256; i++)
+                badCharTable[i] = patternLen;
+
+            for (int i = 0; i < patternLen - 1; i++)
+                badCharTable[pattern[i]] = patternLen - 1 - i;
+
+            fixed (byte* pData = m_vDumpedRegion)
+            fixed (byte* pPattern = pattern)
+            {
+                byte* pEnd = pData + m_vSize - patternLen;
+                byte* pCurrent = pData;
+
+                while (pCurrent <= pEnd)
+                {
+                    int i = patternLen - 1;
+
+                    // 从后向前匹配
+                    while (i >= 0 && pCurrent[i] == pPattern[i])
+                        i--;
+
+                    if (i < 0)
+                        return (int)(pCurrent - pData); // 找到匹配
+
+                    pCurrent += badCharTable[pCurrent[patternLen - 1]];
+                }
+            }
+
+            return -1;
+        }
+
+        #endregion
+
+        #region "公共接口"
+
+        /// <summary>
+        /// 优化的带 Mask 搜索 (推荐使用 SIMD 版本)
+        /// </summary>
+        public IntPtr FindPattern(byte[] pattern, string strMask, int offset)
+        {
+            lock (m_lockObject)
+            {
+                try
+                {
+                    if (strMask.Length != pattern.Length)
+                        return IntPtr.Zero;
+
+                    byte[] mask = PreprocessMask(strMask);
+                    return FindPatternSIMD(pattern, mask, offset);
+                }
+                catch
+                {
+                    return IntPtr.Zero;
+                }
+            }
+        }
+
+        /// <summary>
+        /// 无通配符的超高速搜索
+        /// </summary>
+        public IntPtr FindPattern(byte[] pattern, int offset)
+        {
+            lock (m_lockObject)
+            {
+                if (!m_vDumpedRegionInitialized && !DumpMemory())
+                    return IntPtr.Zero;
+
+                int result = BoyerMooreHorspoolUnsafe(pattern);
+                if (result == -1)
+                    return IntPtr.Zero;
+
+                return m_vAddress + (result + offset);
+            }
+        }
+
+        /// <summary>
+        /// 批量搜索 (优化版)
+        /// </summary>
+        public void FindPattern()
+        {
+            lock (m_lockObject)
+            {
+                try
+                {
+                    if (!m_vDumpedRegionInitialized && !DumpMemory())
+                        return;
+
+                    foreach (var sig in m_SigQueue)
+                    {
+                        if (sig.Address != IntPtr.Zero)
+                            continue; // 已找到
+
+                        if (sig.Mask.Length != sig.Pattern.Length)
+                            continue;
+
+                        byte[] mask = PreprocessMask(sig.Mask);
+                        sig.Address = FindPatternSIMD(sig.Pattern, mask, sig.Offset);
+                    }
+                }
+                catch
+                {
+                    // 静默处理
+                }
+            }
+        }
+
+        #endregion
+
+        #region "资源管理"
+
+        public void ResetRegion()
+        {
+            lock (m_lockObject)
+            {
+                m_vDumpedRegionInitialized = false;
+
+                if (m_vDumpedRegion != null)
+                {
+                    if (m_useArrayPool)
+                        ArrayPool<byte>.Shared.Return(m_vDumpedRegion);
+
+                    m_vDumpedRegion = null;
+                }
+            }
+        }
+
+        public void Dispose()
+        {
+            Dispose(true);
+            GC.SuppressFinalize(this);
+        }
+
+        protected virtual void Dispose(bool disposing)
+        {
+            if (!m_disposed)
+            {
+                if (disposing)
+                {
+                    ResetRegion();
+                    m_SigQueue?.Clear();
+                }
+
+                m_disposed = true;
+            }
+        }
+
+        ~SigScan() => Dispose(false);
+
+        #endregion
+
+        #region "属性"
+
+        public Process Process
+        {
+            get => m_vProcess;
+            set => m_vProcess = value;
+        }
+
+        public IntPtr Address
+        {
+            get => m_vAddress;
+            set => m_vAddress = value;
+        }
+
+        public int Size
+        {
+            get => m_vSize;
+            set => m_vSize = value;
+        }
+
+        public List<Sig> SigQueue
+        {
+            get => m_SigQueue;
+            set => m_SigQueue = value;
+        }
+
+        #endregion
+    }
+#endif
 }

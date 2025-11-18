@@ -150,9 +150,9 @@ namespace ProcessMemoryDataFinder
                 numberOfElementsAddr = address + 3 * IntPtrSize; //(IsX64 ? 0x18 : 0x0C);
 
                 // in a list, regardless of platform, the size element is always 4 bytes
-                var numberOfElementBytes = _memoryReader.ReadData(numberOfElementsAddr, 4);
-                if (numberOfElementBytes == null || numberOfElementBytes.Length != 4) return (-1, IntPtr.Zero);
-                numberOfElements = BitConverter.ToInt32(numberOfElementBytes, 0);
+                Span<byte> numberOfElementBytes = stackalloc byte[4];
+                if (!_memoryReader.ReadData(numberOfElementsAddr, numberOfElementBytes)) return (-1, IntPtr.Zero);
+                numberOfElements = BitConverter.ToInt32(numberOfElementBytes);
 
                 // lets point to the first element in the internal array:
                 // 1. skip VTable of list structure (4 or 8 bytes depending on platform)
@@ -174,17 +174,17 @@ namespace ProcessMemoryDataFinder
                     // 64bit platform, unless string size bytes is 8
                     if (isString)
                     {
-                        var numberOfElementBytes = _memoryReader.ReadData(numberOfElementsAddr, 4);
-                        if (numberOfElementBytes == null || numberOfElementBytes.Length != 4) return (-1, IntPtr.Zero);
-                        numberOfElements = BitConverter.ToInt32(numberOfElementBytes, 0);
+                        Span<byte> numberOfElementBytes = stackalloc byte[4];
+                        if (!_memoryReader.ReadData(numberOfElementsAddr, numberOfElementBytes)) return (-1, IntPtr.Zero);
+                        numberOfElements = BitConverter.ToInt32(numberOfElementBytes);
                         firstElementPtr = numberOfElementsAddr + 4;
                     }
                     else
                     {
-                        var numberOfElementBytes = _memoryReader.ReadData(numberOfElementsAddr, 8);
-                        if (numberOfElementBytes == null || numberOfElementBytes.Length != 8) return (-1, IntPtr.Zero);
+                        Span<byte> numberOfElementBytes = stackalloc byte[8];
+                        if (!_memoryReader.ReadData(numberOfElementsAddr, numberOfElementBytes)) return (-1, IntPtr.Zero);
 
-                        var numberOfElementsLong = BitConverter.ToInt64(numberOfElementBytes, 0);
+                        var numberOfElementsLong = BitConverter.ToInt64(numberOfElementBytes);
                         // ok, realistically we're probably never gonna get an array of more then 2^32-1 elements, so lets cast this down to an int
                         if (numberOfElementsLong > int.MaxValue)
                         {
@@ -198,9 +198,9 @@ namespace ProcessMemoryDataFinder
                 else
                 {
                     // 32bit platform, its always 4 bytes, regardless of the value of isString
-                    var numberOfElementBytes = _memoryReader.ReadData(numberOfElementsAddr, 4);
-                    if (numberOfElementBytes == null || numberOfElementBytes.Length != 4) return (-1, IntPtr.Zero);
-                    numberOfElements = BitConverter.ToInt32(numberOfElementBytes, 0);
+                    Span<byte> numberOfElementBytes = stackalloc byte[4];
+                    if (!_memoryReader.ReadData(numberOfElementsAddr, numberOfElementBytes)) return (-1, IntPtr.Zero);
+                    numberOfElements = BitConverter.ToInt32(numberOfElementBytes);
                     firstElementPtr = numberOfElementsAddr + 4;
                 }
             }
@@ -210,14 +210,14 @@ namespace ProcessMemoryDataFinder
 
         public IntPtr ReadPointer(IntPtr baseAddr)
         {
-            var data = _memoryReader.ReadData(baseAddr, (uint)IntPtrSize);
-            if (data == null)
+            Span<byte> data = stackalloc byte[IntPtrSize];
+            if (!_memoryReader.ReadData(baseAddr, data))
                 return IntPtr.Zero;
 
             if (IsX64)
-                return new IntPtr(BitConverter.ToInt64(data, 0));
+                return new IntPtr(BitConverter.ToInt64(data));
 
-            var rawPtr = BitConverter.ToUInt32(data, 0);
+            var rawPtr = BitConverter.ToUInt32(data);
             if (rawPtr > IntPtrExtensions.MaxValue)
                 return IntPtr.Zero;
 

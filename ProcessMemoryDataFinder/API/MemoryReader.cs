@@ -14,7 +14,7 @@ namespace ProcessMemoryDataFinder.API
     public class MemoryReader : IDisposable
     {
         public delegate IntPtr FindPatternF(byte[] btPattern, string strMask, int nOffset, bool useMask);
-        public delegate byte[] ReadDataF(IntPtr adress, uint size);
+        public delegate bool ReadDataF(IntPtr address, Span<byte> buffer);
 
         private MemoryProcessAddressFinder _internals;
         private readonly ProcessTargetOptions _processTargetOptions;
@@ -137,22 +137,19 @@ namespace ProcessMemoryDataFinder.API
             return IntPtr.Zero;
         }
 
-        public byte[] ReadData(IntPtr address, uint size)
+        public bool ReadData(IntPtr address, Span<byte> buffer)
         {
             if (address == IntPtr.Zero || CurrentProcess == null)
             {
-                return null;
+                return false;
             }
 
-            var bytesRead =
-                _reader.ReadProcessMemory(address, size,
-                    out var bytesNumber);
-            if (bytesNumber == size)
+            if (_reader.ReadProcessMemory(address, buffer) != buffer.Length)
             {
-                return bytesRead;
+                return false;
             }
 
-            return null;
+            return true;
         }
 
         private void OpenProcess()

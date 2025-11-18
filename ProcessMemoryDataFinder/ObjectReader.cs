@@ -60,17 +60,20 @@ namespace ProcessMemoryDataFinder
             return list;
         }
 
-        protected (int NumberOfElements, byte[] Bytes) ReadListBytes(IntPtr baseAddress, int entrySize)
+        protected (int NumberOfElements, int BytesWritten) ReadListBytes(IntPtr baseAddress, Span<byte> buffer,
+            int entrySize)
         {
             var (numberOfElements, firstElementPtr) = GetArrayLikeHeader(true, false, baseAddress);
-            if (numberOfElements < 0) return (-1, null);
-            if (numberOfElements == 0) return (0, Array.Empty<byte>());
+            if (numberOfElements < 0) return (-1, 0);
+            if (numberOfElements == 0) return (0, 0);
 
             var totalByteCount = entrySize * numberOfElements;
-            var bytes = _memoryReader.ReadData(firstElementPtr, (uint)totalByteCount);
-            if (bytes == null || bytes.Length != totalByteCount) return (-1, null);
+            if (buffer.Length < totalByteCount)
+                throw new ArgumentException("Provided buffer is too small", nameof(buffer));
 
-            return (numberOfElements, bytes);
+            return _memoryReader.ReadData(firstElementPtr, buffer.Slice(0, totalByteCount))
+                ? (numberOfElements, totalByteCount)
+                : (-1, 0);
         }
 
         public int[] ReadIntArray(IntPtr baseAddress)

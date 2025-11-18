@@ -6,7 +6,7 @@ using ProcessMemoryDataFinder.Misc;
 
 namespace ProcessMemoryDataFinder.API
 {
-    internal class ProcessMemoryReader
+    internal partial class ProcessMemoryReader
     {
         private Process _mReadProcess;
         public IntPtr m_hProcess = IntPtr.Zero;
@@ -47,7 +47,7 @@ namespace ProcessMemoryDataFinder.API
                 if (!_mReadProcess.SafeHasExited() && m_hProcess == IntPtr.Zero)
                     try
                     {
-                        m_hProcess = ProcessMemoryReaderApi.OpenProcess(0x38, 1, (uint) m_ReadProcess.Id);
+                        m_hProcess = ProcessMemoryReaderApi.OpenProcess(0x38, 1, (uint)m_ReadProcess.Id);
                     }
                     catch (Win32Exception)
                     {
@@ -63,44 +63,38 @@ namespace ProcessMemoryDataFinder.API
         ///     Reads the process memory.
         /// </summary>
         /// <param name="memoryAddress">The memory address.</param>
-        /// <param name="bytesToRead">The bytes to read.</param>
-        /// <param name="bytesRead">The bytes read.</param>
-        /// <returns></returns>
+        /// <param name="buffer">The buffer.</param>
+        /// <returns>The bytes read</returns>
         /// <exception cref="Win32Exception"></exception>
-        public byte[] ReadProcessMemory(IntPtr memoryAddress, uint bytesToRead, out uint bytesRead)
+        public uint ReadProcessMemory(IntPtr memoryAddress, Span<byte> buffer)
         {
             try
             {
                 if (m_hProcess == IntPtr.Zero)
                 {
-                    bytesRead = 0;
-                    return null;
+                    return 0;
                 }
 
-                var buffer = new byte[bytesToRead];
-                if (
-                    ProcessMemoryReaderApi.ReadProcessMemory(m_hProcess, memoryAddress, buffer, bytesToRead,
+                if (ProcessMemoryReaderApi.ReadProcessMemory(m_hProcess, memoryAddress, buffer, (uint)buffer.Length,
                         out var lpNumberOfBytesRead) == 0)
                 {
-                    bytesRead = 0;
-                    return null;
+                    return 0;
                 }
 
                 // lpNumberOfBytesRead is an IntPtr here so technically if we are 32bit platform we should be calling ToInt32()
                 // but that doesnt matter here since we just want a uint value, which on a 32bit platform will work just fine (just tiny bit of overhead of first going to a int64)
                 // and on a 64bit platform we dont have to worry about the value being larger then uint max, since we gave it a uint bytesToRead
                 // so this cast should never fail
-                bytesRead = (uint)lpNumberOfBytesRead.ToInt64();
-                return buffer;
+                return (uint)lpNumberOfBytesRead.ToInt64();
+
             }
             catch
             {
-                bytesRead = 0;
-                return null;
+                return 0;
             }
         }
 
-        private class ProcessMemoryReaderApi
+        private partial class ProcessMemoryReaderApi
         {
             public const uint PROCESS_VM_OPERATION = 8;
             public const uint PROCESS_VM_READ = 0x10;
@@ -112,8 +106,8 @@ namespace ProcessMemoryDataFinder.API
             [DllImport("kernel32.dll")]
             public static extern IntPtr OpenProcess(uint dwDesiredAccess, int bInheritHandle, uint dwProcessId);
 
-            [DllImport("kernel32.dll", SetLastError = true)]
-            public static extern int ReadProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, [In] [Out] byte[] buffer,
+            [LibraryImport("kernel32.dll", SetLastError = true)]
+            public static partial int ReadProcessMemory(IntPtr hProcess, IntPtr lpBaseAddress, Span<byte> buffer,
                 uint size, out IntPtr lpNumberOfBytesRead);
         }
     }

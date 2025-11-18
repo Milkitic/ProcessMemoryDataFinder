@@ -1,9 +1,9 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Reflection;
-using System.Reflection.Emit;
 using ProcessMemoryDataFinder.API;
 using ProcessMemoryDataFinder.Structured.Tokenizer;
 
@@ -96,13 +96,13 @@ namespace ProcessMemoryDataFinder.Structured
 
             ReadHandlers = new Dictionary<Type, ReadObject>()
             {
-                {typeof(int), (address,prop)=>ReadValueObject(address,prop, v => BitConverter.ToInt32(v, 0)) },
-                {typeof(float), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToSingle(v, 0)) },
-                {typeof(double), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToDouble(v, 0)) },
-                {typeof(short), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToInt16(v, 0)) },
-                {typeof(ushort), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToUInt16(v, 0)) },
-                {typeof(bool), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToBoolean(v, 0)) },
-                {typeof(long), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToInt64(v, 0)) },
+                {typeof(int), (address,prop)=>ReadValueObject(address,prop, v => BitConverter.ToInt32(v)) },
+                {typeof(float), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToSingle(v)) },
+                {typeof(double), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToDouble(v)) },
+                {typeof(short), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToInt16(v)) },
+                {typeof(ushort), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToUInt16(v)) },
+                {typeof(bool), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToBoolean(v)) },
+                {typeof(long), (address,prop)=>ReadValueObject(address,prop,v=> BitConverter.ToInt64(v)) },
                 {typeof(string), (address,prop)=>ObjectReader.ReadUnicodeString(address) },
                 {typeof(int[]), (address,prop)=>ObjectReader.ReadIntArray(address) },
                 {typeof(List<int>), (address,prop)=>ObjectReader.ReadIntList(address) },
@@ -318,15 +318,25 @@ namespace ProcessMemoryDataFinder.Structured
             GC.SuppressFinalize(this);
         }
 
-        private object ReadValueObject<T>(IntPtr finalAddress, PropInfo propInfo, Func<byte[], T> converter)
+        private object ReadValueObject<T>(IntPtr finalAddress, PropInfo propInfo, ConvertDelgate<T> converter)
         {
-            var propValue = _memoryReader.ReadData(finalAddress, SizeDictionary[propInfo.UnderlyingPropType]);
-            if (propValue == null)
-                return null;
+            var usize = SizeDictionary[propInfo.UnderlyingPropType];
+            var size = (int)usize;
 
-            return converter(propValue);
+            byte[] array = null;
+            var buffer = size < 256 ? stackalloc byte[size] : array = ArrayPool<byte>.Shared.Rent(size);
+            try
+            {
+                if (array != null) buffer = array.AsSpan(0, size);
+                return _memoryReader.ReadData(finalAddress, buffer) ? converter(buffer) : null;
+            }
+            finally
+            {
+                if (array != null) ArrayPool<byte>.Shared.Return(array);
+            }
         }
 
         public delegate object ReadObject(IntPtr finalAddress, PropInfo propInfo);
+        public delegate T ConvertDelgate<out T>(Span<byte> span);
     }
 }

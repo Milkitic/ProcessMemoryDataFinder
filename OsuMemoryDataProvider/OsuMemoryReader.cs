@@ -396,15 +396,15 @@ namespace OsuMemoryDataProvider
 #endif
                 ResetPointer((int)SignatureNames.PlayingMods);
                 var pointer = GetPointer((int)SignatureNames.PlayingMods);
-                var data1 = ReadData(pointer + 8, 4);
-                var data2 = ReadData(pointer + 12, 4);
+                Span<byte> data1 = stackalloc byte[4];
+                Span<byte> data2 = stackalloc byte[4];
 #if DEBUG && MemoryTimes
                 LogCaller("End");
 #endif
-                if (data1 != null && data2 != null)
+                if (ReadData(pointer + 8, data1) && ReadData(pointer + 12, data2))
                 {
-                    var num1 = BitConverter.ToInt32(data1, 0);
-                    var num2 = BitConverter.ToInt32(data2, 0);
+                    var num1 = BitConverter.ToInt32(data1);
+                    var num2 = BitConverter.ToInt32(data2);
                     return num1 ^ num2;
                 }
 

@@ -1,7 +1,6 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Text;
 
 namespace ProcessMemoryDataFinder.API
 {
@@ -136,10 +135,10 @@ namespace ProcessMemoryDataFinder.API
             return pointer;
         }
 
-        private byte[] GetValue(uint size)
+        private bool GetValue(Span<byte> buffer)
         {
             var address = ResolveAddress();
-            return _readDataFunc(address, size);
+            return _readDataFunc(address, buffer);
         }
 
         private IntPtr ReadPointer(IntPtr baseAddr) => _objectReader.ReadPointer(baseAddr);
@@ -148,50 +147,38 @@ namespace ProcessMemoryDataFinder.API
 
         public bool GetBoolean()
         {
-            var data = GetValue(1);
-            if (data != null)
-                return BitConverter.ToBoolean(data, 0);
-            return false;
+            Span<byte> data = stackalloc byte[1];
+            return GetValue(data) && BitConverter.ToBoolean(data);
         }
 
         public int GetInt()
         {
-            var data = GetValue(4);
-            if (data != null)
-                return BitConverter.ToInt32(data, 0);
-            return -1;
+            Span<byte> data = stackalloc byte[4];
+            return GetValue(data) ? BitConverter.ToInt32(data) : -1;
         }
 
         public ushort GetUShort()
         {
-            var data = GetValue(2);
-            if (data != null)
-                return BitConverter.ToUInt16(data, 0);
-            return 0;
+            Span<byte> data = stackalloc byte[2];
+            return GetValue(data) ? BitConverter.ToUInt16(data) : (ushort)0;
         }
 
         public byte GetByte()
         {
-            var data = GetValue(1);
-            if (data != null)
-                return data[0];
-            return 0;
+            Span<byte> data = stackalloc byte[1];
+            return GetValue(data) ? data[0] : (byte)0;
         }
 
         public double GetDouble()
         {
-            var data = GetValue(8);
-            if (data != null)
-                return BitConverter.ToDouble(data, 0);
-            return 0;
+            Span<byte> data = stackalloc byte[8];
+            return GetValue(data) ? BitConverter.ToDouble(data) : 0;
         }
 
         public float GetFloat()
         {
-            var data = GetValue(4);
-            if (data != null)
-                return BitConverter.ToSingle(data, 0);
-            return -1;
+            Span<byte> data = stackalloc byte[4];
+            return GetValue(data) ? BitConverter.ToSingle(data) : -1;
         }
 
         public List<int> GetIntList() => _objectReader.ReadIntList(ResolveAddress());
